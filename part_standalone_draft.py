@@ -11,6 +11,7 @@ from pathlib import Path
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
+from pivy import coin
 from part_direct_draft import PartDraft
 
 DRAFT_ICON = str(Path(__file__).with_name("Part_Draft.svg"))
@@ -50,7 +51,7 @@ class DraftPanel:
 
         self.buttons["faces"] = self.pick_button("Confirm Selection", "faces")
         self.buttons["faces"].setToolTip("Toggle between selecting faces and previewing the draft")
-        layout.addWidget(self.buttons["faces"])
+        self.add_face_tools(layout)
         self.face_list = DraftFaceList()
         self.face_list.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
         self.face_list.addItems(faces)
@@ -58,7 +59,10 @@ class DraftPanel:
         remove = self.face_list.addAction("Remove selected faces")
         self.face_list.removeRequested.connect(self.remove_faces)
         remove.triggered.connect(self.remove_faces)
-        self.face_list.itemClicked.connect(self.highlight)
+        self.highlight_root = None
+        self.highlight_node = None
+        self.face_list.itemSelectionChanged.connect(self.highlight)
+        self.face_list.itemClicked.connect(self.resume_highlight)
         self.face_list.itemDoubleClicked.connect(lambda *_: self.preview())
         layout.addWidget(self.face_list)
 
@@ -101,6 +105,21 @@ class DraftPanel:
         if self.face_list.count():
             self.preview()
 
+    def add_face_tools(self, layout):
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(self.buttons["faces"])
+        box = QtWidgets.QToolButton()
+        box.setText("Box Select Faces")
+        box.setToolTip("Drag a rectangle to add faces. Ctrl+left-click a selected face to remove it.")
+        box.clicked.connect(self.box_select)
+        row.addWidget(box)
+        layout.addLayout(row)
+
+    def box_select(self):
+        # The Part workbench emits individual face picks for the dragged rectangle.
+        self.set_mode("faces")
+        Gui.runCommand("Part_BoxSelection", 0)
+
     def pick_button(self, text, mode):
         button = QtWidgets.QToolButton()
         button.setText(text)
@@ -117,6 +136,7 @@ class DraftPanel:
             self.feature.ViewObject.hide()
             if self.base is not None:
                 self.base.ViewObject.show()
+        self.draw_highlight()
         self.message("Select faces on one solid." if mode == "faces" and not self.face_list.count() else "")
 
     def message(self, text):
@@ -142,14 +162,85 @@ class DraftPanel:
         if source != self.base:
             self.message("Select faces on " + self.base.Label + ".")
             return
+        # A draft keeps its face list even when the viewport selection is cleared.
+        # Ctrl-click can therefore arrive as either an addition or a removal.
+        if self.unpick_face(doc_name, obj_name, sub):
+            Gui.Selection.removeSelection(source, sub)
+            return
         if not self.face_list.findItems(sub, QtCore.Qt.MatchExactly):
             self.face_list.addItem(sub)
         self.status.hide()
 
-    def highlight(self, item):
-        if self.base is not None:
+    def removeSelection(self, doc_name, obj_name, sub):
+        self.unpick_face(doc_name, obj_name, sub)
+
+    def unpick_face(self, doc_name, obj_name, sub):
+        if (self.mode != "faces" or self.base is None
+                or (doc_name, obj_name) != (self.doc.Name, self.base.Name)
+                or not (QtWidgets.QApplication.keyboardModifiers() & QtCore.Qt.ControlModifier)):
+            return False
+        items = self.face_list.findItems(sub, QtCore.Qt.MatchExactly)
+        if not items:
+            return False
+        self.face_list.takeItem(self.face_list.row(items[0]))
+        return True
+
+    def resume_highlight(self, item):
+        if self.mode != "faces":
             self.set_mode("faces")
-            Gui.Selection.setPreselection(self.doc.Name, self.base.Name, item.text())
+
+    def highlight(self):
+        if self.face_list.selectedItems() and self.mode != "faces":
+            self.set_mode("faces")
+        else:
+            self.draw_highlight()
+
+    def clear_highlight(self):
+        if self.highlight_node is not None:
+            self.highlight_root.removeChild(self.highlight_node)
+            self.highlight_node = None
+            self.highlight_root = None
+
+    def draw_highlight(self):
+        # Draw a transient, unpickable overlay. The tree selection and the
+        # model's saved face colors remain available to the normal edit tools.
+        self.clear_highlight()
+        if self.mode != "faces" or self.base is None:
+            return
+        items = self.face_list.selectedItems()
+        if not items:
+            return
+        shape = self.base.Shape
+        parent = self.base.getGlobalPlacement().multiply(self.base.Placement.inverse())
+        points, indices = [], []
+        for item in items:
+            face = shape.getElement(item.text())
+            vertices, triangles = face.tessellate(max(0.001, face.BoundBox.DiagonalLength * 0.001))
+            offset = len(points)
+            points.extend(tuple(parent.multVec(v)) for v in vertices)
+            for a, b, c in triangles:
+                indices.extend((offset + a, offset + b, offset + c, -1))
+        if not indices:
+            return
+        overlay = coin.SoSeparator()
+        pick = coin.SoPickStyle()
+        pick.style = coin.SoPickStyle.UNPICKABLE
+        light = coin.SoLightModel()
+        light.model = coin.SoLightModel.BASE_COLOR
+        color = coin.SoBaseColor()
+        color.rgb.setValue(1.0, 0.67, 0.12)
+        depth = coin.SoPolygonOffset()
+        depth.factor = -2
+        depth.units = -2
+        coords = coin.SoCoordinate3()
+        coords.point.setValues(0, points)
+        polygons = coin.SoIndexedFaceSet()
+        polygons.coordIndex.setValues(0, indices)
+        for node in (pick, light, color, depth, coords, polygons):
+            overlay.addChild(node)
+        self.highlight_root = Gui.getDocument(self.doc.Name).activeView().getSceneGraph()
+        self.highlight_root.addChild(overlay)
+        self.highlight_node = overlay
 
     def remove_faces(self):
         self.set_mode("faces")
@@ -182,6 +273,7 @@ class DraftPanel:
         self.set_mode("preview")
 
     def detach(self, *args):
+        self.clear_highlight()
         if self.observing:
             Gui.Selection.removeObserver(self)
             self.observing = False

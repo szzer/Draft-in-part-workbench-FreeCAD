@@ -17,8 +17,8 @@ def normal(face, point):
     return face.normalAt(*face.Surface.parameter(point))
 
 
-def rounds(shape, selected):
-    """Find cylindrical rounds tangent to a selected planar support."""
+def rounds(shape):
+    """Find cylindrical rounds that join two tangent planar supports."""
     found = []
     for fillet in shape.Faces:
         if not isinstance(fillet.Surface, Part.Cylinder):
@@ -32,8 +32,7 @@ def rounds(shape, selected):
                 if planar(face) and abs(normal(face, p).dot(normal(fillet, p))) > 1 - 1e-8:
                     if not any(face.isSame(old) for old in supports):
                         supports.append(face)
-        # Keep only rounds joining two planar supports where at least one support is being drafted.
-        if len(supports) == 2 and any(s.isSame(f) for s in supports for f in selected):
+        if len(supports) == 2:
             found.append((fillet, supports))
     return found
 
@@ -126,7 +125,18 @@ class PartDraft:
             obj.Shape = shape.copy()
             return
         selected = [shape.getElement(name) for name in names]
-        blends = rounds(shape, selected)
+        candidates = rounds(shape)
+        picked = list(selected)
+        for fillet, supports in candidates:
+            if any(fillet.isSame(face) for face in picked):
+                # If only the round was picked, taper its two flanks together.
+                # Explicitly picked flanks take precedence.
+                if not any(s.isSame(face) for s in supports for face in picked):
+                    for support in supports:
+                        if not any(support.isSame(face) for face in selected):
+                            selected.append(support)
+        blends = [(fillet, supports) for fillet, supports in candidates
+                  if any(s.isSame(face) for s in supports for face in selected)]
         sharp = shape
         if blends:
             if len(shape.Solids) != 1:
@@ -134,7 +144,10 @@ class PartDraft:
             sharp = shape.Solids[0].defeaturing([fillet for fillet, _ in blends])
             if sharp.isNull() or not sharp.isValid() or len(sharp.Faces) >= len(shape.Faces):
                 raise ValueError("Cannot remove the adjacent fillets cleanly.")
-            selected = [sharp.getElement(support_name(sharp, face)) for face in selected]
+            # Selected fillets in this group are rebuilt on their drafted supports.
+            # Only map faces that still exist on the sharp solid.
+            selected = [sharp.getElement(support_name(sharp, face)) for face in selected
+                        if not any(face.isSame(fillet) for fillet, _ in blends)]
         pull = pull_vector(obj.PullDirection)
         point, axis = neutral_plane(obj.NeutralPlane, pull, selected[0])
         direction = gp_Dir(*(pull if pull is not None else axis))
